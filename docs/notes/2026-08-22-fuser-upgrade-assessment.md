@@ -759,3 +759,48 @@ event-loop thread. `InitFlags::FUSE_HANDLE_KILLPRIV_V2` (bit 28),
 `WriteFlags::FUSE_WRITE_KILL_SUIDGID` (bit 2) and
 `FopenFlags::FOPEN_PARALLEL_DIRECT_WRITES` (bit 6) all exist and match the
 values the two earlier plans declare by hand.
+
+## Addendum, pre-bump: the 0.19.0 diff read (2026-12-03)
+
+Recorded before moving the pin to `=0.19.0`, per the dependency-governance
+practice above. Diff inspected: `v0.18.0..v0.19.0` (66 commits, 64 by Claude,
+2 release commits by Christopher Berner; zero `[dependencies]` changes).
+
+**Breaking API changes affecting `lbfs`.**
+
+- `Filesystem` callbacks gained `kill_suid_gid: bool` (`setattr`, `open`,
+  `create`) for `FUSE_HANDLE_KILLPRIV_V2`, and `Owner` / `Option<Owner>`
+  (`mknod`, `mkdir`, `symlink`, `rename`, `create`) for idmapped mounts.
+  `lbfs-client` ignores `kill_suid_gid` on `setattr`/`open`/`create` (the
+  server already strips suid/sgid on truncate under `KillPrivPolicy::Explicit`,
+  and `FUSE_ATOMIC_O_TRUNC` is withheld) and ignores `Owner` (v1 wire carries
+  no caller credentials).
+- `BackgroundSession::guard` is now private with no `is_finished()` accessor.
+  `LbfsFuse` now exposes a `watch::Receiver<bool>` flipped on `Drop` so
+  `main.rs` awaits session end directly instead of polling, and `loopback.rs`
+  checks it in `wait_ready()`.
+
+**Protocol, mount, and behavioral audit.**
+
+- `KernelConfig::add_capabilities()` now refuses unimplemented capabilities
+  (`FUSE_SECURITY_CTX`, `FUSE_CREATE_SUPP_GROUP`, `FUSE_HAS_INODE_DAX`,
+  `FUSE_OVER_IO_URING`, `FUSE_HAS_RESEND`, `FUSE_REQUEST_TIMEOUT`,
+  `FUSE_SUBMOUNTS`, `FUSE_MAP_ALIGNMENT`, and `FUSE_ALLOW_IDMAP` without
+  `default_permissions` + `SessionACL::All`). `FUSE_HANDLE_KILLPRIV_V2` and
+  every other capability `lbfs` requests remain accepted.
+- ABI minor version bumped `7.40` → `7.44` (for `FUSE_NOTIFY_INC_EPOCH`).
+  `FUSE_SETXATTR_EXT` parser panic fixed (rejects layout mismatch with `None`
+  instead of `assert!`). New optional callbacks (`statx`, `tmpfile`, `syncfs`)
+  default to `ENOSYS`.
+- `BackgroundSession::drop()` now unmounts and waits up to 5 s for the kernel
+  connection to end before joining so `Filesystem::destroy()` finishes before
+  drop returns; `umount_and_join()` returns `EBUSY` if still in use after 5 s.
+  Pure-Rust teardown now unmounts eagerly even with `auto_unmount`, uses
+  `MNT_DETACH` on privileged Linux unmount, propagates `fusermount3` failures,
+  and fixes the inverted `POLLERR` check in `is_mounted()`.
+- `system_time_from_time()` fixes the inbound half of pre-epoch fractional
+  timestamps, closing the `README.md` limitation.
+- `KernelConfig::set_max_write()` now enforces a 4096-byte floor.
+- Unlocked for future follow-up: `ReplyDirectory::remaining_capacity()` and
+  `ReplyDirectoryPlus::remaining_capacity()` (to replace fixed
+  `READDIR_PAGE_BYTES = 4096`).

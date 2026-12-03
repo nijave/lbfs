@@ -57,16 +57,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 // the crate for the sake of one conversion function.
 use fuser::{
     BsdFileFlags, Config, CopyFileRangeFlags, Errno as FuseErrno, FileHandle, FopenFlags,
-    Generation, INodeNo, InitFlags, KernelConfig, LockOwner, MountOption, OpenFlags, RenameFlags,
-    ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry,
-    ReplyLseek, ReplyOpen, ReplyStatfs, ReplyWrite, ReplyXattr, Request, SessionACL, TimeOrNow,
-    WriteFlags,
+    Generation, INodeNo, InitFlags, KernelConfig, LockOwner, MountOption, OpenFlags, Owner,
+    RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty,
+    ReplyEntry, ReplyLseek, ReplyOpen, ReplyStatfs, ReplyWrite, ReplyXattr, Request, SessionACL,
+    TimeOrNow, WriteFlags,
 };
 use lbfs_proto::ops::CopyFileRangeRequest;
 use lbfs_proto::types::{
     DirEntryPlus, Entry, FileAttr, FileKind, NodeId, SetattrArgs, StatfsReply, TimeSet, ROOT_NODE,
 };
 use lbfs_proto::Errno;
+use tokio::sync::watch;
 
 use crate::session::Session;
 
@@ -125,13 +126,12 @@ pub const CONTROL_XATTR_SYNC: &[u8] = b"user.lbfs.sync";
 
 // The driver-initiated half of the control lives in `main.rs`, not here.
 //
-// `destroy` looks like the place for it and is not. fuser calls `destroy` from
-// `Session::run` on a thread that `BackgroundSession` *detaches* rather than
-// joins — the struct has no `Drop` of its own, so dropping it releases the
-// `JoinHandle` and then unmounts. `drop(session)` therefore returns while that
-// thread is still finishing, and the tokio runtime the binary owns can be gone
-// before `destroy` gets to use it: blocking on a shutting-down runtime panics
-// inside the timer driver, on the shutdown path, where a panic helps nobody.
+// `destroy` looks like the place for it and is not. Even though fuser 0.19's
+// `BackgroundSession::drop` waits (boundedly) for the session thread to finish
+// `destroy`, `destroy` still runs on the FUSE session thread — where blocking
+// on the tokio runtime during shutdown is fragile if the session was detached
+// after the wait timeout, and `main.rs` is where the runtime and connection
+// ownership are explicit.
 //
 // The unmount is the better barrier anyway. `umount(2)` syncs the superblock
 // before it detaches, so by the time `drop(session)` returns the kernel has
@@ -638,6 +638,16 @@ pub struct LbfsFuse {
     /// is the direction to err in.
     entry_ttl: Duration,
     writeback: bool,
+    /// Flipped to `true` when this bridge is dropped as the FUSE session ends.
+    /// Replaces `BackgroundSession::guard.is_finished()`, which fuser 0.19 made
+    /// private.
+    ended: watch::Sender<bool>,
+}
+
+impl Drop for LbfsFuse {
+    fn drop(&mut self) {
+        let _ = self.ended.send(true);
+    }
 }
 
 impl LbfsFuse {
@@ -648,13 +658,23 @@ impl LbfsFuse {
         entry_ttl: Duration,
         writeback: bool,
     ) -> LbfsFuse {
+        let (ended, _) = watch::channel(false);
         LbfsFuse {
             session,
             rt,
             attr_ttl,
             entry_ttl,
             writeback,
+            ended,
         }
+    }
+
+    /// Observe the end of the FUSE session that owns this bridge.
+    ///
+    /// Resolves to `true` once `Session::run` exits and drops the filesystem,
+    /// whether from an external unmount, an `init` refusal, or a panic.
+    pub fn ended(&self) -> watch::Receiver<bool> {
+        self.ended.subscribe()
     }
 
     /// What every callback captures before it spawns.
@@ -919,6 +939,9 @@ impl fuser::Filesystem for LbfsFuse {
         _bkuptime: Option<SystemTime>,
         // BSD file flags. Linux has no `chflags`.
         _flags: Option<BsdFileFlags>,
+        // The server clears suid/sgid on truncate (`size.is_some()`) under
+        // `KillPrivPolicy::Explicit`, so v2 wire has no separate flag for this.
+        _kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
         let (ino, fh) = (ino.0, fh.map(|h| h.0));
@@ -957,6 +980,7 @@ impl fuser::Filesystem for LbfsFuse {
         _mode: u32,
         _umask: u32,
         _rdev: u32,
+        _owner: Owner,
         reply: ReplyEntry,
     ) {
         reply.error(FuseErrno::ENOSYS);
@@ -971,6 +995,7 @@ impl fuser::Filesystem for LbfsFuse {
         // Already applied to `mode` by the kernel: this client does not request
         // `FUSE_DONT_MASK`, so there is nothing left to mask.
         _umask: u32,
+        _owner: Owner,
         reply: ReplyEntry,
     ) {
         let parent = parent.0;
@@ -1013,6 +1038,7 @@ impl fuser::Filesystem for LbfsFuse {
         parent: INodeNo,
         link_name: &OsStr,
         target: &std::path::Path,
+        _owner: Owner,
         reply: ReplyEntry,
     ) {
         let parent = parent.0;
@@ -1043,6 +1069,7 @@ impl fuser::Filesystem for LbfsFuse {
         newparent: INodeNo,
         newname: &OsStr,
         flags: RenameFlags,
+        _owner: Option<Owner>,
         reply: ReplyEmpty,
     ) {
         let (parent, newparent, flags) = (parent.0, newparent.0, flags.bits());
@@ -1080,7 +1107,14 @@ impl fuser::Filesystem for LbfsFuse {
         });
     }
 
-    fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+    fn open(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        flags: OpenFlags,
+        _kill_suid_gid: bool,
+        reply: ReplyOpen,
+    ) {
         let ino = ino.0;
         let (session, _) = self.ctx();
         self.rt.spawn(async move {
@@ -1101,6 +1135,8 @@ impl fuser::Filesystem for LbfsFuse {
         mode: u32,
         _umask: u32,
         flags: i32,
+        _kill_suid_gid: bool,
+        _owner: Owner,
         reply: ReplyCreate,
     ) {
         let parent = parent.0;
@@ -1931,7 +1967,7 @@ mod tests {
         }
     }
 
-    /// The ABI level is fixed at 7.40 from fuser 0.18.0 on, which is a claim
+    /// The ABI level is fixed at 7.44 from fuser 0.19.0 on, which is a claim
     /// about what this client understands, and `InitFlags` on this release
     /// names plenty above bit 25 — 26, 27, 29, and 32 through 39 among them.
     /// What keeps the claim honest is not the crate's vocabulary but this
