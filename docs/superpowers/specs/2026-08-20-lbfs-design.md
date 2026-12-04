@@ -542,7 +542,7 @@ linking `libfuse3.so`. The original static-musl plan died on one host
 fact that still holds: Fedora's packaged Rust ships no musl std.
 
 **The `fuser` pin is exact on purpose.** `Cargo.toml` reads
-`fuser = { version = "=0.18.0" }`, not a caret range. Releases after 0.18.0
+`fuser = { version = "=0.19.0" }`, not a caret range. Releases after 0.18.0
 come primarily from a coding agent with, in the maintainer's own words, "at
 least a cursory review from a human", and the project stopped accepting pull
 requests in July 2026 — so the only routes for anything upstream does not

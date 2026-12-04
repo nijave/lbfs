@@ -434,6 +434,8 @@ impl ServerSide {
 /// export through it. See [`Loopback::drop`].
 struct Loopback {
     session: Option<fuser::BackgroundSession>,
+    /// Flips to `true` when `LbfsFuse` drops as the session ends.
+    session_ended: tokio::sync::watch::Receiver<bool>,
     /// The client's own session, the object the mount holds and the one whose
     /// teardown sends `DETACH`. Dropped after the FUSE session and before the
     /// connection below, because it holds the *current* connection — which is
@@ -529,6 +531,7 @@ impl Loopback {
             opts.entry_ttl,
             opts.writeback,
         );
+        let session_ended = fs.ended();
         // The same option list the binary builds, from the same negotiated
         // ceiling: `max_read` has to agree with what the multiplexer will
         // accept or the kernel issues reads that come back `EINVAL`.
@@ -541,6 +544,7 @@ impl Loopback {
 
         let mounted = Loopback {
             session: Some(session),
+            session_ended,
             lbfs_session: Some(lbfs_session),
             conn: Some(conn),
             breaker,
@@ -562,10 +566,10 @@ impl Loopback {
     /// perfectly successful `spawn_mount`. Watching the session thread turns
     /// that into a named failure instead of a twenty-second timeout.
     fn wait_ready(&self) {
-        let session = self.session.as_ref().expect("just mounted");
+        let _ = self.session.as_ref().expect("just mounted");
         wait_for("the mount to answer a readdir", READY_TIMEOUT, || {
             assert!(
-                !session.guard.is_finished(),
+                !*self.session_ended.borrow(),
                 "the FUSE session ended before the mount answered; the client's \
                  `init` refused the kernel's offer (run with RUST_LOG=debug)"
             );

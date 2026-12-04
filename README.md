@@ -304,13 +304,6 @@ a dirent carry different numbers for the same file. A one-line
 change to fuser's `DirEntPlusList::push` would let the client set them
 independently; until then the node id wins where it must.
 
-**Pre-epoch timestamps come back wrong.** fuser's `time_from_system_time`
-mangles a time before 1970 on its way to the kernel. Files dated before the
-epoch are rare and the client fixes nothing here.
-The 0.18.0 pin repairs the outbound half of this — replies now carry a
-fractional pre-1970 time intact — while the inbound half (`utimensat` through
-`system_time_from_time`) still waits on a later fuser release.
-
 **`fsync = "ignore"` is a durability trade, not an optimisation.** See the
 warning under the configuration reference. The server acknowledges syncs it
 never performed.

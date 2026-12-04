@@ -292,6 +292,7 @@ fn run() -> Result<(), StartupError> {
         entry_ttl,
         writeback,
     );
+    let session_ended = fs.ended();
     let session =
         fuser::spawn_mount(fs, &mountpoint, &cfg).map_err(|source| StartupError::Mount {
             path: mountpoint.display().to_string(),
@@ -314,7 +315,7 @@ fn run() -> Result<(), StartupError> {
         readahead::apply(&mountpoint, kb);
     }
 
-    let ending = rt.block_on(wait_for_shutdown(&mut signals, &session));
+    let ending = rt.block_on(wait_for_shutdown(&mut signals, session_ended));
 
     // This is the drain, not just the unmount. `umount(2)` syncs the
     // superblock before it detaches, so the kernel writes back every dirty
@@ -427,40 +428,29 @@ enum Ending {
 
 /// How long to leave a dead session unnoticed.
 ///
-/// Nobody is waiting on the answer, so this trades promptness for not holding a
-/// thread parked on a `join` that usually never returns.
-const SESSION_POLL: Duration = Duration::from_millis(200);
-
 /// Wait for a signal, or for the mount to end underneath this process.
 ///
 /// A dead *connection* is not a reason to exit: the mount stays present and
 /// answers `EIO` until somebody unmounts it (spec §7). A dead *session* is,
-/// because there is no mount left to serve — and the `init` path that refuses a
-/// kernel without the writeback cache reaches exactly this state, having
-/// already returned `Ok` from `spawn_mount`. Without this the process would
-/// wait for a signal that is not coming, holding the runtime, the socket and an
-/// `ENOTCONN` mountpoint.
-///
-/// Polled rather than awaited because `BackgroundSession` hands out its
-/// `JoinHandle` but no way to await it, and `join` would need a thread of its
-/// own for as long as the mount lives.
-async fn wait_for_shutdown(signals: &mut Signals, session: &fuser::BackgroundSession) -> Ending {
-    loop {
-        tokio::select! {
-            _ = signals.interrupt.recv() => {
-                tracing::info!(signal = "SIGINT", "shutting down");
-                return Ending::Signalled;
-            }
-            _ = signals.terminate.recv() => {
-                tracing::info!(signal = "SIGTERM", "shutting down");
-                return Ending::Signalled;
-            }
-            () = tokio::time::sleep(SESSION_POLL) => {
-                if session.guard.is_finished() {
-                    tracing::warn!("the FUSE session ended without a shutdown signal");
-                    return Ending::SessionEnded;
-                }
-            }
+/// because there is no mount left to serve — for example after an external
+/// unmount. Without this the process would wait for a signal that is not
+/// coming, holding the runtime and the socket open.
+async fn wait_for_shutdown(
+    signals: &mut Signals,
+    mut session_ended: tokio::sync::watch::Receiver<bool>,
+) -> Ending {
+    tokio::select! {
+        _ = signals.interrupt.recv() => {
+            tracing::info!(signal = "SIGINT", "shutting down");
+            Ending::Signalled
+        }
+        _ = signals.terminate.recv() => {
+            tracing::info!(signal = "SIGTERM", "shutting down");
+            Ending::Signalled
+        }
+        _ = session_ended.wait_for(|&ended| ended) => {
+            tracing::warn!("the FUSE session ended without a shutdown signal");
+            Ending::SessionEnded
         }
     }
 }

@@ -41,11 +41,11 @@ thiserror = "2"
 # the diff before moving this number; see the governance section and the
 # pre-bump addendum in `docs/notes/2026-08-22-fuser-upgrade-assessment.md`.
 #
-# The `abi-7-*` features are gone as of this release — the ABI level is 7.40,
+# The `abi-7-*` features are gone — the ABI level is 7.44 as of 0.19.0,
 # fixed, with compatibility settled at run time against what the kernel offers.
 # `libfuse` stays off, which selects the crate's pure-Rust mount: it runs
 # `fusermount3` as a child process instead of linking `libfuse3.so`.
-fuser = { version = "=0.18.0" }
+fuser = { version = "=0.19.0" }
 proptest = "1"
 tempfile = "3"
 futures = "0.3"
