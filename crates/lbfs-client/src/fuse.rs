@@ -869,7 +869,7 @@ impl fuser::Filesystem for LbfsFuse {
     /// Teardown. Nothing that needs the runtime — see the note above
     /// [`CONTROL_XATTR_SYNC`] for why the driver's forced sync lives in
     /// `main.rs` instead.
-    fn destroy(&mut self) {
+    fn destroy(&self) {
         let dropped = self.session.dropped_forgets();
         if dropped > 0 {
             // The two counts have different cures. A forget lost to a full
