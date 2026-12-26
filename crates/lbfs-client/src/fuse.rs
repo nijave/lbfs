@@ -26,9 +26,10 @@
 //!
 //! FUSE carries two numbers per inode: `nodeid`, the handle the kernel names
 //! the file by in every later request, and `attr.ino`, the `st_ino` userspace
-//! sees. `fuser` 0.15 conflates them — [`fuser::ReplyEntry::entry`],
+//! sees. `fuser` conflates them — [`fuser::ReplyEntry::entry`],
 //! `ReplyCreate::created` and `ReplyDirectoryPlus::add` all take the nodeid
-//! from `attr.ino` and ignore any separately supplied one. Since the nodeid is
+//! from `attr.ino`, and since fuser 0.23.0 `add` no longer even accepts a
+//! separately supplied one. Since the nodeid is
 //! the load the server can act on, `attr.ino` here is the server's [`NodeId`],
 //! never the exported file's real inode number.
 //!
@@ -56,11 +57,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 // the wire type instead would ripple into every `Result<_, Errno>` signature in
 // the crate for the sake of one conversion function.
 use fuser::{
-    BsdFileFlags, Config, CopyFileRangeFlags, Errno as FuseErrno, FileHandle, FopenFlags,
-    Generation, INodeNo, InitFlags, KernelConfig, LockOwner, MountOption, OpenFlags, Owner,
-    RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty,
-    ReplyEntry, ReplyLseek, ReplyOpen, ReplyStatfs, ReplyWrite, ReplyXattr, Request, SessionACL,
-    TimeOrNow, WriteFlags,
+    Config, CopyFileRangeFlags, Errno as FuseErrno, FallocateFlags, FileHandle, FileType,
+    FopenFlags, Generation, INodeNo, InitFlags, KernelConfig, LockOwner, Mode, MountOption,
+    OpenFlags, Owner, RenameFlags, ReplyAttr, ReplyCopyFileRange, ReplyCreate, ReplyData,
+    ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyLseek, ReplyOpen, ReplyStatfs,
+    ReplyWrite, ReplyXattr, Request, SecurityContext, SessionACL, SetAttr, TimeOrNow, Whence,
+    WriteFlags, XattrFlags,
 };
 use lbfs_proto::ops::CopyFileRangeRequest;
 use lbfs_proto::types::{
@@ -181,6 +183,16 @@ fn kind_of_wire(kind: FileKind) -> fuser::FileType {
         FileKind::Fifo => fuser::FileType::NamedPipe,
         FileKind::CharDevice => fuser::FileType::CharDevice,
         FileKind::BlockDevice => fuser::FileType::BlockDevice,
+    }
+}
+
+/// The kernel's `whence` for the two kinds of seek a filesystem is asked
+/// about. `fuser` decodes the wire value into a [`Whence`] and this maps it
+/// back for the server's `lseek`, which carries the raw syscall numbers.
+fn whence_of(whence: Whence) -> u32 {
+    match whence {
+        Whence::Data => libc::SEEK_DATA as u32,
+        Whence::Hole => libc::SEEK_HOLE as u32,
     }
 }
 
@@ -395,8 +407,12 @@ struct Capability {
 /// would let a plain open destroy data, and truncation rides `SETATTR` instead.
 /// Asking for atomic `O_TRUNC` would tell the kernel to stop sending that
 /// `SETATTR`, and `open(O_TRUNC)` would silently keep the old contents.
-/// `fuser`'s own default set is `FUSE_ASYNC_READ | FUSE_BIG_WRITES` plus
-/// `FUSE_MAX_PAGES`, and none of those is it either.
+/// `fuser`'s own default set is `FUSE_ASYNC_READ | FUSE_BIG_WRITES |`
+/// `FUSE_ASYNC_DIO | FUSE_SETXATTR_EXT` plus `FUSE_MAX_PAGES` (the last two
+/// added to it in fuser 0.22.0), and none of those is it either. The two new
+/// defaults cost nothing here: `FUSE_ASYNC_DIO` this list also asks for (see
+/// below), and `FUSE_SETXATTR_EXT` only changes how the kernel packs a
+/// `SETXATTR` request, which `fuser` unpacks before this client ever sees it.
 ///
 /// A list rather than one bitmask because [`KernelConfig::add_capabilities`] is
 /// all or nothing: one unsupported bit in a combined ask makes it add none of
@@ -423,7 +439,10 @@ fn capabilities(writeback: bool) -> Vec<Capability> {
         // `i_rwsem` across a direct-I/O request and lets one O_DIRECT read or
         // write per inode be outstanding, so a queue depth of 16 on one file
         // arrives here as depth 1. Costs nothing when it is absent — the
-        // kernel simply keeps serialising, which is today's behaviour.
+        // kernel simply keeps serialising, which is today's behaviour. fuser
+        // 0.22.0 began asking for it on every mount itself, so this entry is
+        // now belt-and-braces; it stays so the ask does not rest on a default
+        // that can change under a future bump.
         Capability {
             bit: InitFlags::FUSE_ASYNC_DIO,
             name: "FUSE_ASYNC_DIO",
@@ -917,42 +936,32 @@ impl fuser::Filesystem for LbfsFuse {
         });
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn setattr(
         &self,
         _req: &Request,
         ino: INodeNo,
-        mode: Option<u32>,
-        uid: Option<u32>,
-        gid: Option<u32>,
-        size: Option<u64>,
-        atime: Option<TimeOrNow>,
-        mtime: Option<TimeOrNow>,
-        // Dropped, and it has to be: there is no syscall that sets a ctime
-        // directly, so no backend could honor it. The kernel sends it beside
-        // an mtime when writeback caching is on, and the mtime it rides with
-        // moves the ctime anyway.
-        _ctime: Option<SystemTime>,
+        attrs: SetAttr,
         fh: Option<FileHandle>,
-        _crtime: Option<SystemTime>,
-        _chgtime: Option<SystemTime>,
-        _bkuptime: Option<SystemTime>,
-        // BSD file flags. Linux has no `chflags`.
-        _flags: Option<BsdFileFlags>,
-        // The server clears suid/sgid on truncate (`size.is_some()`) under
+        // The server clears suid/sgid on truncate (`attrs.size.is_some()`) under
         // `KillPrivPolicy::Explicit`, so v2 wire has no separate flag for this.
         _kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
+        // Everything `SetAttr` carries that `SetattrArgs` has no room for is
+        // dropped on purpose. There is no syscall that sets a ctime directly,
+        // so no backend could honor it; the kernel sends it beside an mtime
+        // when writeback caching is on, and the mtime it rides with moves the
+        // ctime anyway. `crtime`, `chgtime` and `bkuptime` are macOS-only and
+        // `flags` is BSD `chflags`; the wire carries none of them.
         let (ino, fh) = (ino.0, fh.map(|h| h.0));
         let (session, ttl) = self.ctx();
         let args = SetattrArgs {
-            mode,
-            uid,
-            gid,
-            size,
-            atime: time_set(atime),
-            mtime: time_set(mtime),
+            mode: attrs.mode.map(|m| u32::from(m.bits())),
+            uid: attrs.uid,
+            gid: attrs.gid,
+            size: attrs.size,
+            atime: time_set(attrs.atime),
+            mtime: time_set(attrs.mtime),
             fh,
         };
         self.rt.spawn(async move {
@@ -977,10 +986,12 @@ impl fuser::Filesystem for LbfsFuse {
         _req: &Request,
         _parent: INodeNo,
         _name: &OsStr,
-        _mode: u32,
-        _umask: u32,
+        _kind: FileType,
+        _mode: Mode,
+        _umask: Mode,
         _rdev: u32,
         _owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
         reply.error(FuseErrno::ENOSYS);
@@ -991,14 +1002,16 @@ impl fuser::Filesystem for LbfsFuse {
         _req: &Request,
         parent: INodeNo,
         name: &OsStr,
-        mode: u32,
+        mode: Mode,
         // Already applied to `mode` by the kernel: this client does not request
         // `FUSE_DONT_MASK`, so there is nothing left to mask.
-        _umask: u32,
+        _umask: Mode,
         _owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
         let parent = parent.0;
+        let mode = u32::from(mode.bits());
         let (session, attr_ttl, entry_ttl) = self.entry_ctx();
         let name = name.as_bytes().to_vec();
         self.rt.spawn(async move {
@@ -1039,6 +1052,7 @@ impl fuser::Filesystem for LbfsFuse {
         link_name: &OsStr,
         target: &std::path::Path,
         _owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
         let parent = parent.0;
@@ -1126,31 +1140,34 @@ impl fuser::Filesystem for LbfsFuse {
         });
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn create(
         &self,
         _req: &Request,
         parent: INodeNo,
         name: &OsStr,
-        mode: u32,
-        _umask: u32,
-        flags: i32,
+        mode: Mode,
+        // Already applied to `mode` by the kernel: this client does not request
+        // `FUSE_DONT_MASK`, so there is nothing left to mask.
+        _umask: Mode,
+        flags: OpenFlags,
         _kill_suid_gid: bool,
         _owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
         reply: ReplyCreate,
     ) {
         let parent = parent.0;
+        let mode = u32::from(mode.bits());
         let (session, ttl) = self.ctx();
         let name = name.as_bytes().to_vec();
         self.rt.spawn(async move {
             let conn = conn!(session, reply);
-            match conn.create(parent, &name, mode, flags as u32).await {
+            match conn.create(parent, &name, mode, flags.0 as u32).await {
                 Ok((e, fh)) => reply.created(
                     &ttl,
                     &to_fuse_attr(e.node, &e.attr),
                     Generation(e.generation),
                     FileHandle(fh),
-                    open_flags(OpenFlags(flags)),
+                    open_flags(flags),
                 ),
                 Err(e) => reply.error(errno(e)),
             }
@@ -1364,7 +1381,6 @@ impl fuser::Filesystem for LbfsFuse {
                     |e, node| {
                         let attr = to_fuse_attr(node, &e.entry.attr);
                         reply.add(
-                            INodeNo(node),
                             e.offset,
                             OsStr::from_bytes(&e.name),
                             &ttl,
@@ -1429,16 +1445,16 @@ impl fuser::Filesystem for LbfsFuse {
         });
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn setxattr(
         &self,
         _req: &Request,
         ino: INodeNo,
         name: &OsStr,
         value: &[u8],
-        flags: i32,
+        flags: XattrFlags,
         // macOS resource forks. Linux always sends zero.
         _position: u32,
+        _kill_sgid: bool,
         reply: ReplyEmpty,
     ) {
         let ino = ino.0;
@@ -1460,7 +1476,10 @@ impl fuser::Filesystem for LbfsFuse {
         }
         self.rt.spawn(async move {
             let conn = conn!(session, reply);
-            reply_unit(reply, conn.setxattr(ino, &name, value, flags as u32).await)
+            reply_unit(
+                reply,
+                conn.setxattr(ino, &name, value, flags.bits() as u32).await,
+            )
         });
     }
 
@@ -1500,7 +1519,7 @@ impl fuser::Filesystem for LbfsFuse {
         fh: FileHandle,
         offset: u64,
         length: u64,
-        mode: i32,
+        mode: FallocateFlags,
         reply: ReplyEmpty,
     ) {
         let (ino, fh) = (ino.0, fh.0);
@@ -1509,35 +1528,32 @@ impl fuser::Filesystem for LbfsFuse {
             let conn = conn!(session, reply);
             reply_unit(
                 reply,
-                conn.fallocate(ino, fh, offset, length, mode as u32).await,
+                conn.fallocate(ino, fh, offset, length, mode.bits() as u32)
+                    .await,
             )
         });
     }
 
-    /// The one offset the kernel still hands over signed, because `SEEK_HOLE`
-    /// and `SEEK_DATA` take a starting point rather than a length. The guard
-    /// stays where its four neighbours lost theirs.
+    /// `fuser` rejects a negative offset with `ENXIO` and a whence other than
+    /// `SEEK_DATA` or `SEEK_HOLE` with `EINVAL` before a filesystem is asked,
+    /// so what arrives here is a plain `u64` and one of two `Whence`s. The
+    /// kernel answers every other kind of `lseek(2)` itself.
     fn lseek(
         &self,
         _req: &Request,
         ino: INodeNo,
         fh: FileHandle,
-        offset: i64,
-        whence: i32,
+        offset: u64,
+        whence: Whence,
         reply: ReplyLseek,
     ) {
         let (ino, fh) = (ino.0, fh.0);
         let (session, _) = self.ctx();
+        let whence = whence_of(whence);
         self.rt.spawn(async move {
             let conn = conn!(session, reply);
-            let Ok(offset) = u64::try_from(offset) else {
-                reply.error(FuseErrno::EINVAL);
-                return;
-            };
-            match conn.lseek(ino, fh, offset, whence as u32).await {
-                // The result is a file offset, so it fits an `i64` on any
-                // filesystem the kernel can represent.
-                Ok(off) => reply.offset(off as i64),
+            match conn.lseek(ino, fh, offset, whence).await {
+                Ok(off) => reply.offset(off),
                 Err(e) => reply.error(errno(e)),
             }
         });
@@ -1556,7 +1572,7 @@ impl fuser::Filesystem for LbfsFuse {
         len: u64,
         // Reserved by the syscall; must be zero, and the kernel checks.
         _flags: CopyFileRangeFlags,
-        reply: ReplyWrite,
+        reply: ReplyCopyFileRange,
     ) {
         let (session, _) = self.ctx();
         self.rt.spawn(async move {
@@ -1571,11 +1587,7 @@ impl fuser::Filesystem for LbfsFuse {
                 len,
             };
             match conn.copy_file_range(&req).await {
-                // FUSE's reply field is 32 bits wide, so a copy larger than
-                // that could not be reported whole; the caller sees a short
-                // copy and comes back for the rest, which is what
-                // `copy_file_range(2)` already allows.
-                Ok(copied) => reply.written(copied.min(u32::MAX as u64) as u32),
+                Ok(copied) => reply.copied(copied),
                 Err(e) => reply.error(errno(e)),
             }
         });
@@ -1967,14 +1979,25 @@ mod tests {
         }
     }
 
-    /// The ABI level is fixed at 7.44 from fuser 0.19.0 on, which is a claim
+    /// `SEEK_DATA` and `SEEK_HOLE` are the only whence values the kernel puts
+    /// on the wire for a filesystem to answer, and the server's `lseek` takes
+    /// the raw syscall numbers.
+    #[test]
+    fn whence_maps_the_two_seeks_the_kernel_asks() {
+        assert_eq!(whence_of(Whence::Data), libc::SEEK_DATA as u32);
+        assert_eq!(whence_of(Whence::Hole), libc::SEEK_HOLE as u32);
+    }
+
+    /// The ABI level is fixed at 7.47 from fuser 0.23.0 on, which is a claim
     /// about what this client understands, and `InitFlags` on this release
     /// names plenty above bit 25 — 26, 27, 29, and 32 through 39 among them.
     /// What keeps the claim honest is not the crate's vocabulary but this
-    /// client's ask: a feature nobody requests is a feature the kernel leaves
-    /// off. Bit 28 is the one high bit this client does ask for, answered by
-    /// the server's own set-user-ID strip. Anything else appearing up here is
-    /// a feature being negotiated with no code behind it.
+    /// client's ask: above bit 25, nothing is requested that this client has
+    /// no code behind. Bit 28 is the one high bit this list asks for, answered
+    /// by the server's own set-user-ID strip. fuser's own defaults now add
+    /// `FUSE_SETXATTR_EXT`, bit 29, on every mount without anything here
+    /// asking; it only changes how the kernel packs `SETXATTR`, which fuser
+    /// unpacks, so it costs no code and does not appear in `requested`.
     #[test]
     fn the_only_high_capability_asked_for_is_killpriv_v2() {
         for writeback in [true, false] {
